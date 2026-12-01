@@ -34,7 +34,8 @@ export const isLiveActive = (live, staleMs, now = Date.now()) =>
   !!live && !live.ended && now < live.until && now - live.at < staleMs;
 
 const minutesText = (ms) => {
-  const m = Math.max(1, Math.ceil(ms / 60000));
+  // 반올림: 서버·기기 시계가 몇 초 어긋나도 시작하자마자 '16분 남음'처럼 보이지 않게
+  const m = Math.max(1, Math.round(ms / 60000));
   return m >= 60 ? `${Math.floor(m / 60)}시간${m % 60 ? ` ${m % 60}분` : ""}` : `${m}분`;
 };
 
