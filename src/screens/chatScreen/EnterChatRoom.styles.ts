@@ -204,6 +204,13 @@ const styles = StyleSheet.create({
     minHeight: 40,
     maxHeight: 120,
   },
+  attachButton: {
+    width: 36,
+    height: 40,
+    marginRight: 4,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
   sendButton: {
     width: 40,
     height: 40,

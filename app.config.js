@@ -16,6 +16,13 @@ module.exports = ({ config }) => {
       backgroundColor: "#ffffff",
     },
     assetBundlePatterns: ["**/*"],
+    plugins: [
+      ...(config.plugins || []),
+      [
+        "expo-location",
+        { locationWhenInUsePermission: "채팅방에 현재 위치를 공유하려면 위치 접근 권한이 필요합니다." },
+      ],
+    ],
     ios: {
       supportsTablet: true,
     },

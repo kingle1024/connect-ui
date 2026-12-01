@@ -15,6 +15,8 @@ import InviteModal from "./InviteModal";
 import ParticipantsModal from "./ParticipantsModal";
 import CallPanel from "./CallPanel";
 import useVoiceCall from "./useVoiceCall";
+import LocationBubble, { parseLocation } from "./LocationBubble";
+import * as Location from "expo-location";
 import Constants from "expo-constants";
 import Icon from "react-native-vector-icons/Ionicons"; // 🌟 아이콘 사용을 위해 임포트 🌟
 import localStyles from "./EnterChatRoom.styles";
@@ -32,7 +34,11 @@ const MessageType = {
   LEAVE: "LEAVE", // 🌟 LEAVE 메시지 타입 사용
   INVITE: "INVITE",
   KICK: "KICK",
+  LOCATION: "LOCATION", // 위치 공유 (content = {"lat":..,"lng":..})
 };
+
+// 말풍선으로 보여 주는(사람이 보낸) 메시지
+const isBubbleType = (type) => type === MessageType.CHAT || type === MessageType.LOCATION;
 
 // 서버 insertDts(LocalDateTime, 예: "2026-11-23T10:15:30" 또는 [2026,11,23,10,15,30]) → Date
 const parseDate = (value) => {
@@ -310,7 +316,7 @@ export default function EnterChatRoom({ route, navigation }) {
     if (!joinedRef.current) return; // 서버에 만든 적 없는 새 방
     if (String(roomId).startsWith("board_")) return; // 모집 채팅방은 글과 함께 남는다 (방장 혼자여도)
     if (!stomp || !stomp.connected || !historyLoadedRef.current) return;
-    if (messagesRef.current.some((m) => m.type === MessageType.CHAT)) return;
+    if (messagesRef.current.some((m) => isBubbleType(m.type))) return;
 
     const res = await fetch(`${API_BASE_URL}/api/chat/rooms/participants`, {
       method: "POST",
@@ -416,6 +422,45 @@ export default function EnterChatRoom({ route, navigation }) {
     } else {
       console.warn("STOMP 클라이언트가 연결되지 않았습니다.");
     }
+  };
+
+  // 📍 현재 위치 공유: 확인 → 위치 권한 → 현재 좌표를 LOCATION 메시지로 보낸다
+  const [sharingLocation, setSharingLocation] = useState(false);
+  const sendLocation = async () => {
+    if (sharingLocation) return;
+    if (!client.current || !client.current.connected) {
+      Alert.alert("연결 중", "채팅 서버에 연결된 뒤 다시 시도해 주세요.");
+      return;
+    }
+    setSharingLocation(true);
+    try {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== "granted") {
+        Alert.alert("위치 권한 필요", "위치를 공유하려면 브라우저(기기) 설정에서 위치 접근을 허용해 주세요.");
+        return;
+      }
+      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      const round = (v) => Math.round(v * 1e6) / 1e6;
+      const content = JSON.stringify({ lat: round(pos.coords.latitude), lng: round(pos.coords.longitude) });
+      await ensureJoined();
+      if (!client.current || !client.current.connected) return;
+      client.current.publish({
+        destination: "/app/chat.sendMessage",
+        body: JSON.stringify({ type: MessageType.LOCATION, roomId, sender: username, content }),
+      });
+    } catch (e) {
+      console.warn("위치 가져오기 실패", e);
+      Alert.alert("위치를 가져올 수 없어요", "잠시 후 다시 시도해 주세요.");
+    } finally {
+      setSharingLocation(false);
+    }
+  };
+
+  const confirmSendLocation = () => {
+    Alert.alert("위치 공유", "현재 위치를 이 대화방에 보낼까요?", [
+      { text: "보내기", onPress: sendLocation },
+      { text: "취소", style: "cancel" },
+    ]);
   };
 
   const handleKeyDown = (e) => {
@@ -532,7 +577,7 @@ export default function EnterChatRoom({ route, navigation }) {
   const listItems = useMemo(() => {
     const sameGroup = (a, b) =>
       !!a && !!b &&
-      a.type === MessageType.CHAT && b.type === MessageType.CHAT &&
+      isBubbleType(a.type) && isBubbleType(b.type) &&
       a.sender === b.sender &&
       minuteKey(a.insertDts) === minuteKey(b.insertDts);
 
@@ -545,7 +590,7 @@ export default function EnterChatRoom({ route, navigation }) {
         result.push({ kind: "date", id: `date-${dayKey}`, label: formatDay(date) });
         lastDayKey = dayKey;
       }
-      if (msg.type !== MessageType.CHAT) {
+      if (!isBubbleType(msg.type)) {
         const text = systemText(msg);
         if (text) result.push({ kind: "system", id: `sys-${msg.id}`, text });
         return;
@@ -581,14 +626,23 @@ export default function EnterChatRoom({ route, navigation }) {
     const isMyMessage = msg.sender === username;
     // 시간은 묶음의 마지막 말풍선에만 표시
     const time = isLast ? formatTime(msg.insertDts) : "";
+    const location = msg.type === MessageType.LOCATION ? parseLocation(msg.content) : null;
+    const bubble = (mine) =>
+      location ? (
+        <LocationBubble location={location} senderName={senderNameOf(msg)} mine={mine} />
+      ) : (
+        <View style={[localStyles.bubble, mine ? localStyles.myBubble : localStyles.otherBubble]}>
+          <Text style={mine ? localStyles.myMessageText : localStyles.messageText}>
+            {msg.type === MessageType.LOCATION ? "📍 위치를 공유했습니다." : msg.content}
+          </Text>
+        </View>
+      );
 
     if (isMyMessage) {
       return (
         <View style={[localStyles.row, localStyles.rowMine, isFirst && localStyles.rowGroupStart]}>
           {!!time && <Text style={localStyles.timeText}>{time}</Text>}
-          <View style={[localStyles.bubble, localStyles.myBubble]}>
-            <Text style={localStyles.myMessageText}>{msg.content}</Text>
-          </View>
+          {bubble(true)}
         </View>
       );
     }
@@ -607,9 +661,7 @@ export default function EnterChatRoom({ route, navigation }) {
             <Text style={localStyles.senderText} numberOfLines={1}>{senderNameOf(msg)}</Text>
           )}
           <View style={localStyles.otherBubbleRow}>
-            <View style={[localStyles.bubble, localStyles.otherBubble]}>
-              <Text style={localStyles.messageText}>{msg.content}</Text>
-            </View>
+            {bubble(false)}
             {!!time && <Text style={localStyles.timeText}>{time}</Text>}
           </View>
         </View>
@@ -739,6 +791,18 @@ export default function EnterChatRoom({ route, navigation }) {
       />
 
       <View style={localStyles.inputContainer}>
+        <TouchableOpacity
+          style={localStyles.attachButton}
+          onPress={confirmSendLocation}
+          disabled={sharingLocation}
+          accessibilityLabel="위치 공유"
+        >
+          <Icon
+            name="location-outline"
+            size={24}
+            color={sharingLocation ? theme.colors.textDisabled : theme.colors.textMuted}
+          />
+        </TouchableOpacity>
         <TextInput
           style={localStyles.input}
           value={currentMessage}
