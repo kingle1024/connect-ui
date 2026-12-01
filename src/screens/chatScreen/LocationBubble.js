@@ -2,6 +2,7 @@ import React from "react";
 import { View, Text, Image, TouchableOpacity, Linking, StyleSheet } from "react-native";
 import Icon from "react-native-vector-icons/Ionicons";
 import theme from "@/modules/theme";
+import { LIVE_STALE_MS } from "@/modules/liveLocationShare";
 
 // 위치 메시지 content({"lat":..,"lng":..})를 좌표로 바꾼다. 형식이 틀리면 null.
 export const parseLocation = (content) => {
@@ -15,6 +16,29 @@ export const parseLocation = (content) => {
     return null;
   }
 };
+
+// 실시간 위치 메시지 content({"lat","lng","at","until","ended"})를 읽는다. 형식이 틀리면 null.
+export const parseLiveLocation = (content) => {
+  const location = parseLocation(content);
+  if (!location) return null;
+  try {
+    const v = typeof content === "string" ? JSON.parse(content) : content;
+    return { ...location, at: Number(v.at) || 0, until: Number(v.until) || 0, ended: !!v.ended };
+  } catch {
+    return null;
+  }
+};
+
+// 공유가 아직 살아 있는지 (중지하지 않았고, 시간이 남았고, 최근에 갱신됐는지)
+export const isLiveActive = (live, staleMs, now = Date.now()) =>
+  !!live && !live.ended && now < live.until && now - live.at < staleMs;
+
+const minutesText = (ms) => {
+  const m = Math.max(1, Math.ceil(ms / 60000));
+  return m >= 60 ? `${Math.floor(m / 60)}시간${m % 60 ? ` ${m % 60}분` : ""}` : `${m}분`;
+};
+
+const agoText = (ms) => (ms < 60000 ? "방금" : `${Math.floor(ms / 60000)}분 전`);
 
 const MAP_W = 240;
 const MAP_H = 140;
@@ -47,9 +71,35 @@ const tilesFor = (lat, lng) => {
   return { left, top, tiles };
 };
 
-export default function LocationBubble({ location, senderName, mine }) {
+/**
+ * 위치 카드. live 를 주면 실시간 위치 카드가 된다.
+ *  live = { at, until, ended }  /  onStop: 내 공유일 때 '공유 중지' 버튼
+ */
+export default function LocationBubble({ location, senderName, mine, live, onStop }) {
   const { lat, lng } = location;
   const { left, top, tiles } = tilesFor(lat, lng);
+
+  // 남은 시간·마지막 갱신 문구가 흘러가도록 공유 중에는 15초마다 다시 그린다
+  const [now, setNow] = React.useState(Date.now());
+  const ticking = !!live && !live.ended && now < live.until;
+  if (live) live = { ...live, active: isLiveActive(live, LIVE_STALE_MS, now) };
+  React.useEffect(() => {
+    if (!ticking) return undefined;
+    const t = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, [ticking]);
+
+  let title = "위치 공유";
+  let subtitle = "탭해서 지도에서 보기";
+  if (live) {
+    if (live.active) {
+      title = "실시간 위치 공유 중";
+      subtitle = `${minutesText(live.until - now)} 남음 · ${agoText(Math.max(0, now - live.at))} 갱신`;
+    } else {
+      title = "실시간 위치 공유 종료";
+      subtitle = "마지막 위치 · 탭해서 지도에서 보기";
+    }
+  }
 
   const openMap = () => {
     const label = encodeURIComponent(`${senderName || "공유한"} 위치`);
@@ -74,18 +124,39 @@ export default function LocationBubble({ location, senderName, mine }) {
             />
           ))}
         </View>
+        {live && !live.active && <View style={styles.endedShade} pointerEvents="none" />}
         <View style={styles.pin} pointerEvents="none">
-          <Icon name="location" size={32} color="#E5484D" />
+          <Icon name="location" size={32} color={live && !live.active ? "#8A9096" : "#E5484D"} />
         </View>
+        {live?.active && (
+          <View style={styles.liveBadge} pointerEvents="none">
+            <View style={styles.liveDot} />
+            <Text style={styles.liveBadgeText}>LIVE</Text>
+          </View>
+        )}
         <Text style={styles.attribution}>© OpenStreetMap</Text>
       </View>
       <View style={styles.footer}>
-        <Icon name="navigate-circle-outline" size={18} color={theme.colors.primary} />
+        <Icon
+          name={live ? "radio-outline" : "navigate-circle-outline"}
+          size={18}
+          color={live && !live.active ? theme.colors.textMuted : theme.colors.primary}
+        />
         <View style={styles.footerTextBox}>
-          <Text style={styles.title}>위치 공유</Text>
-          <Text style={styles.subtitle}>탭해서 지도에서 보기</Text>
+          <Text style={styles.title}>{title}</Text>
+          <Text style={styles.subtitle}>{subtitle}</Text>
         </View>
       </View>
+      {live?.active && onStop && (
+        <TouchableOpacity
+          style={styles.stopButton}
+          onPress={onStop}
+          accessibilityRole="button"
+          accessibilityLabel="실시간 위치 공유 중지"
+        >
+          <Text style={styles.stopText}>공유 중지</Text>
+        </TouchableOpacity>
+      )}
     </TouchableOpacity>
   );
 }
@@ -127,7 +198,31 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
-  footerTextBox: { marginLeft: 8 },
+  footerTextBox: { marginLeft: 8, flex: 1 },
+  endedShade: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.45)",
+  },
+  liveBadge: {
+    position: "absolute",
+    left: 8,
+    top: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#E5484D",
+    borderRadius: 10,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  liveDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#fff", marginRight: 4 },
+  liveBadgeText: { color: "#fff", fontSize: 10, fontWeight: "700" },
+  stopButton: {
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.border,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  stopText: { fontSize: 14, fontWeight: "600", color: "#E5484D" },
   title: { fontSize: 14, fontWeight: "600", color: theme.colors.text },
   subtitle: { fontSize: 12, color: theme.colors.textMuted, marginTop: 1 },
 });

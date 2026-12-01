@@ -12,11 +12,19 @@ import Alert from '@blazejkustra/react-native-alert';
 import { Client } from "@stomp/stompjs";
 import SockJS from "sockjs-client";
 import InviteModal from "./InviteModal";
+import LocationShareSheet from "./LocationShareSheet";
 import ParticipantsModal from "./ParticipantsModal";
 import CallPanel from "./CallPanel";
 import useVoiceCall from "./useVoiceCall";
-import LocationBubble, { parseLocation } from "./LocationBubble";
+import LocationBubble, { parseLocation, parseLiveLocation } from "./LocationBubble";
 import * as Location from "expo-location";
+import {
+  LIVE_STALE_MS,
+  getLiveShare,
+  subscribeLiveShare,
+  startLiveShare,
+  stopLiveShare,
+} from "@/modules/liveLocationShare";
 import Constants from "expo-constants";
 import Icon from "react-native-vector-icons/Ionicons"; // 🌟 아이콘 사용을 위해 임포트 🌟
 import localStyles from "./EnterChatRoom.styles";
@@ -35,10 +43,13 @@ const MessageType = {
   INVITE: "INVITE",
   KICK: "KICK",
   LOCATION: "LOCATION", // 위치 공유 (content = {"lat":..,"lng":..})
+  // 실시간 위치 공유 (content = {"lat","lng","at","until","ended"}). 공유하는 동안 같은 id 로 계속 다시 온다.
+  LIVE_LOCATION: "LIVE_LOCATION",
 };
 
 // 말풍선으로 보여 주는(사람이 보낸) 메시지
-const isBubbleType = (type) => type === MessageType.CHAT || type === MessageType.LOCATION;
+const isBubbleType = (type) =>
+  type === MessageType.CHAT || type === MessageType.LOCATION || type === MessageType.LIVE_LOCATION;
 
 // 서버 insertDts(LocalDateTime, 예: "2026-11-23T10:15:30" 또는 [2026,11,23,10,15,30]) → Date
 const parseDate = (value) => {
@@ -252,7 +263,14 @@ export default function EnterChatRoom({ route, navigation }) {
             receivedMessage.id =
               Date.now().toString() + Math.random().toString(36).substr(2, 9);
           }
-          setMessages((prevMessages) => [...prevMessages, receivedMessage]);
+          setMessages((prevMessages) => {
+            // 실시간 위치는 같은 메시지가 위치만 바뀌어 다시 온다 → 제자리에서 바꿔 끼운다
+            const at = prevMessages.findIndex((m) => String(m.id) === String(receivedMessage.id));
+            if (at < 0) return [...prevMessages, receivedMessage];
+            const next = prevMessages.slice();
+            next[at] = { ...prevMessages[at], ...receivedMessage };
+            return next;
+          });
         });
 
         // 음성 통화 신호 (참가/퇴장/연결 정보)
@@ -359,11 +377,12 @@ export default function EnterChatRoom({ route, navigation }) {
     return unsubscribe;
   }, [navigation, removeRoomIfEmpty]);
 
+  // 새 메시지가 붙을 때만 맨 아래로 (실시간 위치가 갱신될 때마다 스크롤이 튀지 않게 개수로 본다)
   useEffect(() => {
     if (flatListRef.current && messages.length > 0) {
       flatListRef.current.scrollToEnd({ animated: true });
     }
-  }, [messages]);
+  }, [messages.length]);
 
   const joinRoom = () => {
     if (client.current && client.current.connected) {
@@ -456,12 +475,54 @@ export default function EnterChatRoom({ route, navigation }) {
     }
   };
 
-  const confirmSendLocation = () => {
-    Alert.alert("위치 공유", "현재 위치를 이 대화방에 보낼까요?", [
-      { text: "보내기", onPress: sendLocation },
+  // 📍 실시간 위치 공유: 화면을 떠나도 이어지도록 모듈(liveLocationShare)이 위치를 추적해 보낸다
+  const [liveShare, setLiveShare] = useState(getLiveShare());
+  useEffect(() => subscribeLiveShare(setLiveShare), []);
+  const sharingHere = !!liveShare && String(liveShare.roomId) === String(roomId);
+
+  const startLive = async (minutes) => {
+    if (sharingLocation) return;
+    if (!client.current || !client.current.connected) {
+      Alert.alert("연결 중", "채팅 서버에 연결된 뒤 다시 시도해 주세요.");
+      return;
+    }
+    setSharingLocation(true);
+    try {
+      await ensureJoined();
+      await startLiveShare({ roomId, sender: username, minutes });
+    } catch (e) {
+      console.warn("실시간 위치 공유 시작 실패", e);
+      Alert.alert("실시간 위치 공유", e?.message || "공유를 시작하지 못했어요.");
+    } finally {
+      setSharingLocation(false);
+    }
+  };
+
+  const stopLive = (messageId) => {
+    Alert.alert("실시간 위치 공유", "공유를 멈출까요?", [
+      { text: "중지", onPress: () => stopLiveShare({ messageId, sender: username }) },
       { text: "취소", style: "cancel" },
     ]);
   };
+
+  const [locationSheetVisible, setLocationSheetVisible] = useState(false);
+  const confirmSendLocation = () => setLocationSheetVisible(true);
+
+  // 내가 예전에 켜 둔 실시간 공유인데 지금 추적하고 있지 않은 것(앱을 닫았다 다시 연 경우 등)은 끝낸다.
+  // 다른 기기에서 공유 중일 수 있으니 최근 갱신이 끊긴(LIVE_STALE_MS 넘게 조용한) 것만 정리한다.
+  const endedStaleRef = useRef(new Set());
+  useEffect(() => {
+    const now = Date.now();
+    messages.forEach((m) => {
+      if (m.type !== MessageType.LIVE_LOCATION || m.sender !== username) return;
+      if (endedStaleRef.current.has(String(m.id))) return;
+      if (liveShare && String(liveShare.messageId) === String(m.id)) return;
+      const live = parseLiveLocation(m.content);
+      if (!live || live.ended || now >= live.until || now - live.at < LIVE_STALE_MS) return;
+      endedStaleRef.current.add(String(m.id));
+      stopLiveShare({ messageId: m.id, sender: username });
+    });
+  }, [messages, liveShare, username]);
 
   const handleKeyDown = (e) => {
     if (Platform.OS === "web") {
@@ -626,14 +687,23 @@ export default function EnterChatRoom({ route, navigation }) {
     const isMyMessage = msg.sender === username;
     // 시간은 묶음의 마지막 말풍선에만 표시
     const time = isLast ? formatTime(msg.insertDts) : "";
-    const location = msg.type === MessageType.LOCATION ? parseLocation(msg.content) : null;
+    const live = msg.type === MessageType.LIVE_LOCATION ? parseLiveLocation(msg.content) : null;
+    const location = live || (msg.type === MessageType.LOCATION ? parseLocation(msg.content) : null);
     const bubble = (mine) =>
       location ? (
-        <LocationBubble location={location} senderName={senderNameOf(msg)} mine={mine} />
+        <LocationBubble
+          location={location}
+          senderName={senderNameOf(msg)}
+          mine={mine}
+          live={live}
+          onStop={mine ? () => stopLive(msg.id) : undefined}
+        />
       ) : (
         <View style={[localStyles.bubble, mine ? localStyles.myBubble : localStyles.otherBubble]}>
           <Text style={mine ? localStyles.myMessageText : localStyles.messageText}>
-            {msg.type === MessageType.LOCATION ? "📍 위치를 공유했습니다." : msg.content}
+            {msg.type === MessageType.LOCATION || msg.type === MessageType.LIVE_LOCATION
+              ? "📍 위치를 공유했습니다."
+              : msg.content}
           </Text>
         </View>
       );
@@ -823,6 +893,15 @@ export default function EnterChatRoom({ route, navigation }) {
         </TouchableOpacity>
       </View>
 
+      <LocationShareSheet
+        visible={locationSheetVisible}
+        sharingHere={sharingHere}
+        sharingElsewhere={!!liveShare && !sharingHere}
+        onClose={() => setLocationSheetVisible(false)}
+        onSendOnce={sendLocation}
+        onStartLive={startLive}
+        onStopLive={() => stopLiveShare()}
+      />
       <InviteModal
         visible={inviteModalVisible}
         onClose={closeInviteModal}
