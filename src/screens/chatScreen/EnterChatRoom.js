@@ -147,7 +147,28 @@ export default function EnterChatRoom({ route, navigation }) {
       }));
 
       // 이전 메시지들을 먼저 설정하고, 이후 실시간 메시지가 추가되도록 합니다.
-      setMessages(formattedHistory);
+      // 아직 서버 확인을 못 받은 내 말풍선(보내는 중/실패)은 다시 불러와도 남긴다.
+      // 단, 그 사이 실제로 저장돼 기록에 들어온 메시지는 기록 쪽만 남긴다 (중복 방지).
+      setMessages((prev) => {
+        const claimed = new Set();
+        const locals = prev.filter((m) => {
+          if (!m.localId) return false;
+          const savedIdx = formattedHistory.findIndex((h, i) => {
+            if (claimed.has(i) || h.sender !== username || h.content !== m.content) return false;
+            const t = parseDate(h.insertDts);
+            return t && t.getTime() >= m.sentAt - 5000;
+          });
+          if (savedIdx >= 0) {
+            claimed.add(savedIdx);
+            const timer = sendTimersRef.current.get(m.localId);
+            if (timer) clearTimeout(timer);
+            sendTimersRef.current.delete(m.localId);
+            return false;
+          }
+          return true;
+        });
+        return [...formattedHistory, ...locals];
+      });
       historyLoadedRef.current = true;
 
       // 로딩된 메시지들이 보일 수 있도록 스크롤을 맨 아래로 이동
@@ -264,6 +285,21 @@ export default function EnterChatRoom({ route, navigation }) {
               Date.now().toString() + Math.random().toString(36).substr(2, 9);
           }
           setMessages((prevMessages) => {
+            // 내가 보낸 메시지가 돌아오면, 먼저 그려 둔 '보내는 중' 말풍선을 이 메시지로 바꿔 끼운다.
+            // (서버는 받은 순서대로 뿌리므로 같은 내용의 가장 오래된 대기 말풍선이 짝이다)
+            if (receivedMessage.sender === username && receivedMessage.type === MessageType.CHAT) {
+              const local = prevMessages.findIndex(
+                (m) => m.localId && m.status === "sending" && m.content === receivedMessage.content
+              );
+              if (local >= 0) {
+                const timer = sendTimersRef.current.get(prevMessages[local].localId);
+                if (timer) clearTimeout(timer);
+                sendTimersRef.current.delete(prevMessages[local].localId);
+                const next = prevMessages.slice();
+                next[local] = receivedMessage;
+                return next;
+              }
+            }
             // 실시간 위치는 같은 메시지가 위치만 바뀌어 다시 온다 → 제자리에서 바꿔 끼운다
             const at = prevMessages.findIndex((m) => String(m.id) === String(receivedMessage.id));
             if (at < 0) return [...prevMessages, receivedMessage];
@@ -421,14 +457,58 @@ export default function EnterChatRoom({ route, navigation }) {
     return joinPromiseRef.current;
   };
 
-  const sendMessage = async () => {
-    const content = currentMessage;
-    if (content.trim() === "") return;
+  // 서버가 내 메시지를 돌려줄 때까지 기다리는 시간. 넘기면 '전송 실패'로 바꾼다.
+  const SEND_ACK_TIMEOUT_MS = 10000;
+  const sendTimersRef = useRef(new Map());
+  useEffect(() => {
+    const timers = sendTimersRef.current;
+    return () => timers.forEach((t) => clearTimeout(t));
+  }, []);
 
-    if (client.current && client.current.connected) {
-      setCurrentMessage("");
+  const markLocalFailed = (localId) => {
+    const timer = sendTimersRef.current.get(localId);
+    if (timer) clearTimeout(timer);
+    sendTimersRef.current.delete(localId);
+    setMessages((prev) =>
+      prev.map((m) => (m.localId === localId && m.status === "sending" ? { ...m, status: "failed" } : m))
+    );
+  };
+
+  // 응답을 기다리지 않고 내 말풍선을 바로 그린다(낙관적 업데이트).
+  // 서버가 같은 메시지를 방에 다시 뿌려 주면 그걸로 바꿔 끼우고(구독 콜백), 끝내 안 오면 '전송 실패'로 표시한다.
+  const sendChatContent = async (content) => {
+    const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const insertDts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const mine = messagesRef.current.find((m) => m.sender === username && m.senderName);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: localId,
+        localId,
+        status: "sending",
+        sentAt: now.getTime(),
+        type: MessageType.CHAT,
+        roomId,
+        sender: username,
+        senderName: mine?.senderName,
+        content,
+        insertDts,
+      },
+    ]);
+
+    if (!client.current || !client.current.connected) {
+      markLocalFailed(localId);
+      return;
+    }
+    sendTimersRef.current.set(
+      localId,
+      setTimeout(() => markLocalFailed(localId), SEND_ACK_TIMEOUT_MS)
+    );
+    try {
       await ensureJoined();
-      if (!client.current || !client.current.connected) return;
+      if (!client.current || !client.current.connected) throw new Error("STOMP 연결 끊김");
       client.current.publish({
         destination: "/app/chat.sendMessage",
         body: JSON.stringify({
@@ -438,9 +518,36 @@ export default function EnterChatRoom({ route, navigation }) {
           content,
         }),
       });
-    } else {
-      console.warn("STOMP 클라이언트가 연결되지 않았습니다.");
+    } catch (e) {
+      console.warn("메시지 전송 실패", e);
+      markLocalFailed(localId);
     }
+  };
+
+  const sendMessage = () => {
+    const content = currentMessage;
+    if (content.trim() === "") return;
+    setCurrentMessage("");
+    sendChatContent(content);
+  };
+
+  // 전송 실패한 말풍선을 누르면: 다시 보내기 / 삭제
+  const onPressFailedMessage = (msg) => {
+    Alert.alert("메시지를 보내지 못했어요", "다시 보낼까요?", [
+      {
+        text: "다시 보내기",
+        onPress: () => {
+          setMessages((prev) => prev.filter((m) => m.localId !== msg.localId));
+          sendChatContent(msg.content);
+        },
+      },
+      {
+        text: "삭제",
+        style: "destructive",
+        onPress: () => setMessages((prev) => prev.filter((m) => m.localId !== msg.localId)),
+      },
+      { text: "취소", style: "cancel" },
+    ]);
   };
 
   // 📍 현재 위치 공유: 확인 → 위치 권한 → 현재 좌표를 LOCATION 메시지로 보낸다
@@ -709,10 +816,28 @@ export default function EnterChatRoom({ route, navigation }) {
       );
 
     if (isMyMessage) {
+      // 서버 확인 전(보내는 중)은 흐리게, 실패하면 빨간 안내 + 눌러서 다시 보내기
+      if (msg.status === "failed") {
+        return (
+          <TouchableOpacity
+            style={[localStyles.row, localStyles.rowMine, isFirst && localStyles.rowGroupStart]}
+            onPress={() => onPressFailedMessage(msg)}
+            accessibilityRole="button"
+            accessibilityLabel="전송 실패한 메시지 다시 보내기"
+          >
+            <Text style={[localStyles.timeText, { color: theme.colors.danger }]}>⚠ 전송 실패 · 눌러서 재전송</Text>
+            <View style={{ opacity: 0.6 }}>{bubble(true)}</View>
+          </TouchableOpacity>
+        );
+      }
       return (
         <View style={[localStyles.row, localStyles.rowMine, isFirst && localStyles.rowGroupStart]}>
-          {!!time && <Text style={localStyles.timeText}>{time}</Text>}
-          {bubble(true)}
+          {msg.status === "sending" ? (
+            <Text style={localStyles.timeText}>전송 중…</Text>
+          ) : (
+            !!time && <Text style={localStyles.timeText}>{time}</Text>
+          )}
+          <View style={msg.status === "sending" ? { opacity: 0.6 } : undefined}>{bubble(true)}</View>
         </View>
       );
     }

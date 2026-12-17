@@ -44,6 +44,7 @@ export interface Post {
   currentParticipants: number; // 모집 인원
   verified?: boolean; // 작성자의 더존 이메일 인증 여부 (인증 마크 표시용)
   replies?: Reply[]; // 댓글
+  pending?: boolean; // 등록 요청을 보냈지만 아직 응답이 오지 않은 임시 글 (id 는 음수)
 }
 
 export interface Reply {

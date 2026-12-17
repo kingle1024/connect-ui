@@ -156,7 +156,21 @@ export default function ConnectScreen() {
     await deletePost(id);
   };
 
+  // 아직 등록 응답을 기다리는 임시 글(음수 id)은 서버에 없으니 열거나 메뉴를 띄우지 않는다
+  const showStillSaving = () =>
+    Toast.show({
+      type: "info",
+      text1: "아직 등록 중이에요",
+      text2: "잠시 후 다시 눌러 주세요.",
+      visibilityTime: 1500,
+      topOffset: insets.top,
+    });
+
   const onPressListItem = (postId: number) => {
+    if (postId < 0) {
+      showStillSaving();
+      return;
+    }
     // 모집 글 열람은 로그인 없이 허용 (참여/작성/댓글 시점에만 로그인 안내)
     navigation.push("ConnectDetail", { parentId: postId });
   };
@@ -193,35 +207,45 @@ export default function ConnectScreen() {
     ) {
       return;
     }
+    // 응답을 기다리지 않고 바로 시트를 닫고 목록 맨 위에 '등록 중' 글을 보여준다(낙관적 업데이트).
+    // 입력값은 성공한 뒤에 비운다 — 실패하면 쓴 내용 그대로 시트를 다시 열어 바로 재시도할 수 있다.
+    const saving = savePost();
+    refRBSheet.current?.close();
+    // + 버튼을 누른 탭이 선택된 상태로 돌아온다 (탭이 바뀌면 목록도 그 탭 기준으로 다시 불러온다)
+    setSelectedCategory(newPostSourceCategoryRef.current);
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    Toast.show({
+      type: 'success',
+      text1: '게시글 등록 완료',
+      visibilityTime: 2000,
+      topOffset: insets.top,
+    });
     try {
-      await savePost();
+      await saving;
       resetTitleInput();
       resetContenInput();
       resetDestinationInput();
       resetMaxCapacityInput();
       resetCategoryInput();
-      refRBSheet.current?.close();
-      // + 버튼을 누른 탭이 선택된 상태로 돌아온다 (탭이 바뀌면 목록도 그 탭 기준으로 다시 불러온다)
-      setSelectedCategory(newPostSourceCategoryRef.current);
-      flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
-      Toast.show({
-        type: 'success',
-        text1: '게시글 등록 완료',
-        visibilityTime: 2000,
-        topOffset: insets.top,
-      });
-    } catch (ex) {
+    } catch (ex: any) {
+      const data = ex?.response?.data;
       Toast.show({
         type: 'error',
-        text1: '등록 실패',
-        text2: '게시글 등록 중 오류가 발생했습니다.',
-        visibilityTime: 3000,
+        text1: '등록 실패 · 작성한 내용을 다시 열었어요',
+        text2:
+          (typeof data === 'string' && data) || data?.message || '게시글 등록 중 오류가 발생했습니다.',
+        visibilityTime: 4000,
         topOffset: insets.top,
       });
+      refRBSheet.current?.open();
     }
   };
 
   const onPressMore = async (item: Post) => {
+    if (item.id < 0) {
+      showStillSaving();
+      return;
+    }
     const me = actor ?? (await ensureActor());
     if (me) {
       // Build action sheet options conditionally: include "삭제" only for the author
@@ -306,26 +330,36 @@ export default function ConnectScreen() {
     }
   };
 
-  // 모집 참여 (서버에 저장). 성공하면 목록의 참여 인원도 바로 바꾼다.
+  // 모집 참여 (서버에 저장). 응답을 기다리지 않고 참여 인원을 바로 +1 해서 보여주고(낙관적 업데이트),
+  // 성공하면 서버 인원으로 맞추고, 실패하면 원래 인원으로 되돌린다.
   const onPressJoin = async (item: Post) => {
-    try {
-      const { data } = await apiClient.post<Post>(`/api/boards/${item.id}/participants`);
+    const optimisticCount = item.currentParticipants + 1;
+    const setCount = (count: number, onlyIf?: number) =>
       setPosts((prev) =>
         prev.map((p) =>
-          p.id === item.id ? { ...p, currentParticipants: data.currentParticipants } : p
+          p.id === item.id && (onlyIf === undefined || p.currentParticipants === onlyIf)
+            ? { ...p, currentParticipants: count }
+            : p
         )
       );
-      Toast.show({
-        type: "success",
-        text1: "참여 완료!",
-        text2: `${item.title} 모집에 참여했습니다.`,
-        visibilityTime: 3000,
-        topOffset: insets.top,
-      });
+    setCount(optimisticCount);
+    Toast.show({
+      type: "success",
+      text1: "참여 완료!",
+      text2: `${item.title} 모집에 참여했습니다.`,
+      visibilityTime: 3000,
+      topOffset: insets.top,
+    });
+    try {
+      const { data } = await apiClient.post<Post>(`/api/boards/${item.id}/participants`);
+      setCount(data.currentParticipants);
     } catch (error: any) {
+      // 그 사이 목록을 다시 불러와 다른 값이 됐다면 서버 값이 맞으니 건드리지 않는다
+      setCount(item.currentParticipants, optimisticCount);
       Toast.show({
         type: "error",
-        text1:
+        text1: "참여 실패 · 참여 전으로 되돌렸어요",
+        text2:
           typeof error?.response?.data === "string"
             ? error.response.data
             : "참여 중 오류가 발생했습니다.",

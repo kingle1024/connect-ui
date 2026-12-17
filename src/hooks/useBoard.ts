@@ -11,6 +11,12 @@ import apiClient from "@/utils/api";
 import Constants from "expo-constants";
 import Toast from "react-native-toast-message";
 import {
+  isPostDeletePending,
+  markPostDeleted,
+  unmarkPostDeleted,
+  usePendingPostDeletes,
+} from "@/modules/pendingPostDeletes";
+import {
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import {
@@ -212,6 +218,22 @@ export const useBoard = () => {
     setAppliedFilter({ field: "title", keyword: "", openOnly: false });
   }, []);
 
+  // 등록 요청을 보냈지만 아직 응답이 오지 않은 임시 글 (key = 음수 임시 id)
+  const pendingCreatesRef = useRef<Map<number, Post>>(new Map());
+
+  // 지금 보고 있는 카테고리 탭에 이 글이 보여야 하는지.
+  // '기타' 필터일 때는 직접입력 카테고리도 서버와 동일하게 포함시킨다.
+  const matchesFilter = useCallback(
+    (post: Post) =>
+      selectedCategory === CATEGORY_FILTER_ALL ||
+      selectedCategory === post.category ||
+      (selectedCategory === CATEGORY_ETC && !categories.includes(post.category)),
+    [selectedCategory, categories]
+  );
+  // loadPosts 가 카테고리 목록이 바뀔 때마다 새로 만들어져 목록을 또 부르지 않도록 ref 로 읽는다
+  const matchesFilterRef = useRef(matchesFilter);
+  matchesFilterRef.current = matchesFilter;
+
   const loadPosts = useCallback(async () => {
     try {
       const postResults = await axiosInstance.get<PostListResponse>(
@@ -224,23 +246,26 @@ export const useBoard = () => {
       );
 
       const postData = postResults.data;
-      setPosts(
-        postData.posts.map((item) => ({
-          id: item.id,
-          title: item.title,
-          content: item.content,
-          category: item.category,
-          commentCount: item.commentCount,
-          userId: item.userId,
-          userName: item.userName,
-          insertDts: item.insertDts,
-          deadlineDts: item.deadlineDts,
-          destination: item.destination,
-          maxCapacity: item.maxCapacity,
-          currentParticipants: item.currentParticipants,
-          verified: item.verified,
-        }))
+      const serverPosts: Post[] = postData.posts.map((item) => ({
+        id: item.id,
+        title: item.title,
+        content: item.content,
+        category: item.category,
+        commentCount: item.commentCount,
+        userId: item.userId,
+        userName: item.userName,
+        insertDts: item.insertDts,
+        deadlineDts: item.deadlineDts,
+        destination: item.destination,
+        maxCapacity: item.maxCapacity,
+        currentParticipants: item.currentParticipants,
+        verified: item.verified,
+      }));
+      // 아직 등록 응답을 기다리는 임시 글은 다시 불러와도 사라지지 않게 맨 위에 유지한다
+      const pendingCreates = Array.from(pendingCreatesRef.current.values()).filter((p) =>
+        matchesFilterRef.current(p)
       );
+      setPosts([...pendingCreates, ...serverPosts]);
       setHasNextPage(postData.nextPageToken != null);
       setNextPageCursor(postData.nextPageToken ?? null);
       setPostsStatus("ok");
@@ -299,22 +324,44 @@ export const useBoard = () => {
     }
   }, [nextPageCursor, buildFilterParams]);
 
-  const { user } = useContext(AuthContext);
+  const { user, guest } = useContext(AuthContext);
 
+  // 글 등록. 응답을 기다리지 않고 임시 글(음수 id, pending)을 목록 맨 위에 바로 그리고,
+  // 성공하면 서버 값으로 바꿔 끼운다. 실패하면 임시 글을 걷어내고 에러를 던진다(호출자가 안내·재시도).
   const savePost = useCallback(async () => {
-    try {
-      const payload = {
-        title: titleInput,
-        content: contentInput,
-        category: categoryInput,
-        userId: user?.userId ?? "anonymous",
-        userName: user?.name ?? "익명",
-        deadlineDts: toDeadlinePayload(deadlineDts),
-        destination: destinationInput,
-        maxCapacity: parseInt(maxCapacityInput || "0", 10) || 0,
-        currentParticipants: 1,
-      };
+    const payload = {
+      title: titleInput,
+      content: contentInput,
+      category: categoryInput,
+      userId: user?.userId ?? "anonymous",
+      userName: user?.name ?? "익명",
+      deadlineDts: toDeadlinePayload(deadlineDts),
+      destination: destinationInput,
+      maxCapacity: parseInt(maxCapacityInput || "0", 10) || 0,
+      currentParticipants: 1,
+    };
+    const writer = user ?? guest;
+    const tempId = -Date.now();
+    const tempPost: Post = {
+      ...payload,
+      id: tempId,
+      userId: writer?.userId ?? payload.userId,
+      userName: writer?.name ?? payload.userName,
+      commentCount: 0,
+      insertDts: dayjs().format("YYYY-MM-DDTHH:mm:ss"),
+      verified: !!user?.verified,
+      pending: true,
+    };
+    pendingCreatesRef.current.set(tempId, tempPost);
+    if (matchesFilterRef.current(tempPost)) {
+      setPosts((prev) => [tempPost, ...prev]);
+    }
+    const dropTemp = () => {
+      pendingCreatesRef.current.delete(tempId);
+      setPosts((prev) => prev.filter((p) => p.id !== tempId));
+    };
 
+    try {
       const resp = await axiosInstance.post("/api/boards", payload);
       const created = resp.data;
 
@@ -334,24 +381,22 @@ export const useBoard = () => {
         verified: created.verified ?? false,
       };
 
-      // 낙관적 추가로 즉시 노출한 뒤, 서버 기준 목록으로 동기화한다.
-      // (정렬·commentCount·verified 등 서버에서 채워지는 값까지 새로고침 없이 반영)
-      // 다른 카테고리로 필터 중이면 목록에 끼워 넣지 않는다.
-      // '기타' 필터일 때는 직접입력 카테고리도 서버와 동일하게 포함시킨다.
-      const isCustomCategoryPost = !categories.includes(newPost.category);
-      if (
-        selectedCategory === CATEGORY_FILTER_ALL ||
-        selectedCategory === newPost.category ||
-        (selectedCategory === CATEGORY_ETC && isCustomCategoryPost)
-      ) {
-        setPosts((prev) => [newPost, ...prev]);
-      }
-      await loadPosts();
+      // 임시 글을 서버 값으로 바꿔 끼운다 (그 사이 목록을 다시 불러왔어도 임시 글은 유지돼 있다)
+      pendingCreatesRef.current.delete(tempId);
+      setPosts((prev) => {
+        const withoutDup = prev.filter((p) => p.id !== newPost.id);
+        return withoutDup.some((p) => p.id === tempId)
+          ? withoutDup.map((p) => (p.id === tempId ? newPost : p))
+          : withoutDup;
+      });
+      // 정렬·commentCount 등 서버 기준으로 뒤에서 조용히 맞춘다 (기다리지 않음)
+      loadPosts();
       // 직접입력으로 새 카테고리가 생겼을 수 있으므로 필터 칩도 갱신
       loadCategories();
       return newPost;
     } catch (ex) {
       console.error("savePost failed", ex);
+      dropTemp();
       throw ex;
     }
   }, [
@@ -362,14 +407,21 @@ export const useBoard = () => {
     maxCapacityInput,
     deadlineDts,
     user,
+    guest,
     loadPosts,
     loadCategories,
-    selectedCategory,
-    categories,
   ]);
 
   const deletePost = useCallback(
+    // 응답을 기다리지 않고 목록에서 바로 뺀다(낙관적 업데이트). 실패하면 다시 보여주고 에러를 알린다.
     async (id: number) => {
+      markPostDeleted(id);
+      Toast.show({
+        type: 'success',
+        text1: '게시글 삭제 완료',
+        visibilityTime: 2000,
+        topOffset: insets.top,
+      });
       try {
         const accessToken = await AsyncStorage.getItem("accessToken");
         await axiosInstance.delete(`/api/boards/${id}`, {
@@ -378,41 +430,40 @@ export const useBoard = () => {
             'Content-Type': 'application/json',
           },
         });
+        unmarkPostDeleted(id);
         setPosts((prev) => prev.filter((p) => p.id !== id));
+      } catch (ex: any) {
+        // 숨겨 두었던 글을 제자리에 다시 보여준다
+        unmarkPostDeleted(id);
+        const data = ex?.response?.data;
+        const reason =
+          data?.code === 'AUTHENTICATION_REQUIRED' && data?.message
+            ? data.message
+            : typeof data === 'string' && data
+              ? data
+              : '게시글 삭제 중 오류가 발생했습니다.';
         Toast.show({
-          type: 'success',
-          text1: '게시글 삭제 완료',
-          visibilityTime: 2000,
+          type: 'error',
+          text1: '삭제 실패 · 게시글을 되돌렸어요',
+          text2: reason,
+          visibilityTime: 3000,
           topOffset: insets.top,
         });
-      } catch (ex: any) {
-        switch (ex.response.data.code) {
-          case 'AUTHENTICATION_REQUIRED': {
-            Toast.show({
-              type: 'error',
-              text1: '삭제 실패',
-              text2: ex.response.data.message,
-              visibilityTime: 3000,
-              topOffset: insets.top,
-            });
-          }
-          default: {
-            Toast.show({
-              type: 'error',
-              text1: '삭제 실패',
-              text2: '게시글 삭제 중 오류가 발생했습니다.',
-              visibilityTime: 3000,
-              topOffset: insets.top,
-            });
-          }
-        }
       }
     },
-    [user]
+    [insets.top]
+  );
+
+  // 삭제 요청 중인 글은 응답 전이라도 목록에서 숨긴다
+  const pendingDeletesVersion = usePendingPostDeletes();
+  const visiblePosts = useMemo(
+    () => posts.filter((p) => !isPostDeletePending(p.id)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [posts, pendingDeletesVersion]
   );
 
   return {
-    posts,
+    posts: visiblePosts,
     postsStatus,
     setPosts,
     loadPosts,

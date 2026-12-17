@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
 } from "react-native";
 import Alert from '@blazejkustra/react-native-alert';
+import Toast from "react-native-toast-message";
 import { useNavigation, NavigationProp, useFocusEffect } from "@react-navigation/native";
 import { Feather, AntDesign } from "@expo/vector-icons";
 import FriendItem from "@/components/FriendItem";
@@ -282,60 +283,67 @@ const FriendsListScreen = () => {
     }
   };
 
-  // --- 변경된 부분: 서버 삭제 요청 후 성공하면 목록에서 제거 (Authorization + currentUserId 포함) ---
+  // 친구 삭제. 응답을 기다리지 않고 목록에서 바로 빼고(낙관적 업데이트), 실패하면 제자리에 되돌리고 알린다.
   const handleDelete = async () => {
     if (!selectedFriend || deleting) return;
-    setDeleting(true);
+    const target = selectedFriend;
 
     Alert.alert(
       "친구 삭제",
-      `'${selectedFriend.name}' 님을 친구 목록에서 삭제하시겠습니까?`,
+      `'${target.name}' 님을 친구 목록에서 삭제하시겠습니까?`,
       [
         {
           text: "취소",
           style: "cancel",
-          onPress: () => setDeleting(false),
         },
         {
           text: "삭제",
           style: "destructive",
           onPress: async () => {
-            try {
-              const currentUserId = me?.userId;
-              if (!currentUserId) {
-                Alert.alert("권한 오류", "작업을 수행하려면 로그인되어 있어야 합니다.");
-                setDeleting(false);
-                return;
-              }
+            const currentUserId = me?.userId;
+            if (!currentUserId) {
+              Alert.alert("권한 오류", "작업을 수행하려면 로그인되어 있어야 합니다.");
+              return;
+            }
 
+            const index = friends.findIndex((f) => f.id === target.id);
+            setFriends((prev) => prev.filter((f) => f.id !== target.id));
+            closeActions();
+
+            const restore = (message: string) => {
+              setFriends((prev) => {
+                if (prev.some((f) => f.id === target.id)) return prev;
+                const at = index < 0 ? prev.length : Math.min(index, prev.length);
+                return [...prev.slice(0, at), target, ...prev.slice(at)];
+              });
+              Alert.alert("친구 삭제 실패", `${message}\n친구 목록에 다시 되돌렸어요.`);
+            };
+
+            try {
+              setDeleting(true);
               // 게스트는 로그인 토큰이 없다 (친구 API 는 경로의 userId 로 동작)
               const token = user ? await getAuthToken() : null;
 
-              const endpoint = `${API_BASE_URL}/api/friends/${encodeURIComponent(currentUserId)}/friends/${encodeURIComponent(selectedFriend.id)}`;
+              const endpoint = `${API_BASE_URL}/api/friends/${encodeURIComponent(currentUserId)}/friends/${encodeURIComponent(target.id)}`;
 
               const res = await fetch(endpoint, {
                 method: "DELETE",
-                headers:
-                  {
-                    Accept: "application/json",
-                    "Content-Type": "application/json",
-                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                  },
+                headers: {
+                  Accept: "application/json",
+                  "Content-Type": "application/json",
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
               });
 
-              if (res.ok) {
-                setFriends((prev) => prev.filter((f) => f.id !== selectedFriend.id));
-                closeActions();
-              } else if (res.status === 401 || res.status === 403) {
-                Alert.alert("권한 오류", "로그인이 필요하거나 권한이 없습니다.");
-              } else {
+              if (res.status === 401 || res.status === 403) {
+                restore("로그인이 필요하거나 권한이 없습니다.");
+              } else if (!res.ok) {
                 const json = await res.json().catch(() => null);
-                const message = json?.error || json?.message || "친구 삭제에 실패했습니다.";
-                Alert.alert("오류", message);
+                restore(json?.error || json?.message || "친구 삭제에 실패했습니다.");
               }
             } catch (err) {
               console.error("친구 삭제 실패:", err);
-              Alert.alert("네트워크 오류", "서버에 연결할 수 없습니다. 다시 시도해 주세요.");
+              restore("서버에 연결할 수 없습니다. 다시 시도해 주세요.");
             } finally {
               setDeleting(false);
             }
@@ -346,31 +354,63 @@ const FriendsListScreen = () => {
   };
 
   type FriendRequestStatus = "ACCEPTED" | "REJECTED";
+  // 친구 요청 수락/거절. 응답을 기다리지 않고 요청 목록에서 바로 빼고(수락이면 친구 목록에 바로 넣고),
+  // 실패하면 원래대로 되돌리고 알린다.
   const handleProcessFriendRequest = async (item: Friend, status: FriendRequestStatus) => {
-    // 요청 ID와 현재 로그인한 사용자가 일치하는지 추가 확인 (선택 사항이지만 안전함)
     if (!item.senderId) {
+      Alert.alert("오류", "친구의 아이디가 잘못되었습니다.");
       return;
     }
-    setProcessingRequestId(item.senderId);
+    const currentUserId = me?.userId || me?.email;
+    if (!currentUserId) {
+      Alert.alert("권한 오류", "로그인이 필요합니다.");
+      return;
+    }
+    if (processingRequestId === item.id) return;
+    setProcessingRequestId(item.id);
+
+    const requestIndex = pendingRequests.findIndex((req) => req.id === item.id);
+    const acceptedFriend: Friend = {
+      id: String(item.senderId),
+      name: item.name,
+      avatar: item.avatar,
+      online: false,
+      favorite: false,
+    } as Friend;
+    setPendingRequests((prev) => prev.filter((req) => req.id !== item.id));
+    if (status === "ACCEPTED") {
+      setFriends((prev) => (prev.some((f) => f.id === acceptedFriend.id) ? prev : [...prev, acceptedFriend]));
+    }
+    Toast.show({
+      type: "success",
+      text1:
+        status === "ACCEPTED"
+          ? `'${item.name}' 님의 친구 요청을 수락했어요`
+          : `'${item.name}' 님의 친구 요청을 거절했어요`,
+      visibilityTime: 2000,
+    });
+
+    const restore = (message: string) => {
+      setPendingRequests((prev) => {
+        if (prev.some((req) => req.id === item.id)) return prev;
+        const at = requestIndex < 0 ? prev.length : Math.min(requestIndex, prev.length);
+        return [...prev.slice(0, at), item, ...prev.slice(at)];
+      });
+      if (status === "ACCEPTED") {
+        setFriends((prev) => prev.filter((f) => f.id !== acceptedFriend.id));
+      }
+      Toast.hide();
+      Alert.alert(
+        status === "ACCEPTED" ? "친구 요청 수락 실패" : "친구 요청 거절 실패",
+        `${message}\n요청을 다시 되돌렸어요.`
+      );
+    };
 
     try {
-      const currentUserId = me?.userId || me?.email;
-      if (!currentUserId) {
-        Alert.alert("권한 오류", "로그인이 필요합니다.");
-        setProcessingRequestId(null);
-        return;
-      }
       // 게스트는 로그인 토큰이 없다 (친구 API 는 경로의 userId 로 동작)
       const token = user ? await getAuthToken() : null;
-      if (!item.senderId) {
-        Alert.alert("오류", "친구의 아이디가 잘못되었습니다.");
-        setProcessingRequestId(null);
-        return;
-      }
-
-      // DB 구조에 따라, requestId는 friend_requests 테이블의 id입니다.
       // receiver_id가 현재 사용자와 일치하는지 백엔드에서 반드시 확인해야 합니다.
-      const endpoint = `${API_BASE_URL}/api/friends/${encodeURIComponent(currentUserId)}/friend-requests/${encodeURIComponent(item.senderId)}/process`
+      const endpoint = `${API_BASE_URL}/api/friends/${encodeURIComponent(currentUserId)}/friend-requests/${encodeURIComponent(item.senderId)}/process`;
 
       const res = await fetch(endpoint, {
         method: "PUT",
@@ -380,29 +420,19 @@ const FriendsListScreen = () => {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         // 백엔드의 FriendRequestProcessDto에 맞게 body 구성
-        body: JSON.stringify({
-          status: status, // 친구 요청 수락 또는 거절을 의미하는 상태
-        }),
+        body: JSON.stringify({ status }),
       });
 
-
       if (res.ok) {
-        if (status === "ACCEPTED") {
-          Alert.alert("알림", `'${item.name}' 님의 친구 요청을 수락했습니다.`);
-        } else {
-          Alert.alert("알림", `'${item.name}' 님의 친구 요청을 거절했습니다.`);
-        }
-        
-        setPendingRequests(prev => prev.filter(req => req.requestId !== item.requestId));
-        fetchFriends();
+        // 서버 기준 이름·상태로 조용히 맞춘다
+        if (status === "ACCEPTED") fetchFriends();
       } else {
         const json = await res.json().catch(() => null);
-        const message = json?.error || json?.message || "친구 요청 수락에 실패했습니다.";
-        Alert.alert("오류", message);
+        restore(json?.error || json?.message || "요청을 처리하지 못했습니다.");
       }
     } catch (err) {
-      console.error("친구 요청 수락 실패:", err);
-      Alert.alert("네트워크 오류", "서버에 연결할 수 없습니다.");
+      console.error("친구 요청 처리 실패:", err);
+      restore("서버에 연결할 수 없습니다.");
     } finally {
       setProcessingRequestId(null);
     }

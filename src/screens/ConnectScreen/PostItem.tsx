@@ -36,7 +36,8 @@ export default function PostItem({ item, now, me, insets, onPressListItem, onPre
 
   return (
     <TouchableOpacity
-      style={localStyles.postItem}
+      // 서버 응답 전의 임시 글은 살짝 흐리게 보여준다
+      style={[localStyles.postItem, item.pending && { opacity: 0.6 }]}
       onPress={() => onPressListItem(item.id)}
       activeOpacity={0.7}
     >
@@ -58,7 +59,9 @@ export default function PostItem({ item, now, me, insets, onPressListItem, onPre
             <Text style={{ fontSize: 13, color: theme.colors.textSecondary }}>{item.destination}</Text>
           </View>
         </View>
-        <Text style={localStyles.metaText}>{formatRelativeTime(item.insertDts)}</Text>
+        <Text style={localStyles.metaText}>
+          {item.pending ? "등록 중…" : formatRelativeTime(item.insertDts)}
+        </Text>
       </View>
 
       <View style={{ flexDirection: "row", alignItems: "center" }}>

@@ -32,6 +32,7 @@ import {
 } from "@/utils/formatRelativeTime";
 import { useBackClose } from "@/navigation/webBackStack";
 import { useReply } from "@/hooks/useReply";
+import { markPostDeleted, unmarkPostDeleted } from "@/modules/pendingPostDeletes";
 import CustomBottomSheet, {
   CustomBottomSheetRef,
 } from "@/components/modals/CustomBottomSheet";
@@ -273,25 +274,31 @@ const ConnectDetail = () => {
       setIsSendingFriendRequest(false);
       return;
     }
+    // 응답을 기다리지 않고 바로 시트를 닫고 '보냈어요'를 띄운다(낙관적 처리). 실패하면 그때 알린다.
+    setSelectedUser(null);
+    refSheet.current?.close();
+    Toast.show({
+      type: "success",
+      text1: "친구 요청을 보냈어요",
+      text2: `${targetUserDisplayName}님에게 친구 요청을 보냈습니다.`,
+      visibilityTime: 2000,
+      topOffset: insets.top,
+    });
     try {
-      const response = await tempAxiosInstance.post(`/api/friends/${currentUserId}/friend-requests`, {
+      await tempAxiosInstance.post(`/api/friends/${currentUserId}/friend-requests`, {
         receiverUserId: targetUserId,
       });
-
-      if (response.status === 200 || response.status === 201) {
-        Alert.alert("친구 요청 완료", `${targetUserDisplayName}님에게 친구 요청을 보냈습니다.`);
-      } else {
-        Alert.alert("친구 요청 실패", "친구 요청 전송에 실패했습니다.");
-      }
     } catch (error: any) {
       console.error("친구 요청 실패:", error);
-      Alert.alert("오류", error.response?.data?.message || "친구 요청 중 오류가 발생했습니다.");
+      Toast.hide();
+      Alert.alert(
+        "친구 요청 실패",
+        error.response?.data?.message || `${targetUserDisplayName}님에게 친구 요청을 보내지 못했어요. 다시 시도해 주세요.`
+      );
     } finally {
       setIsSendingFriendRequest(false);
-      setSelectedUser(null); // 요청 후 바텀시트 닫기
-      refSheet.current?.close(); // 요청 후 바텀시트 닫기
     }
-  }, [isSendingFriendRequest, member, guest, ensureActor]);
+  }, [isSendingFriendRequest, member, guest, ensureActor, insets.top]);
 
   useEffect(() => {
     if (routes.params.parentId) {
@@ -433,7 +440,11 @@ const ConnectDetail = () => {
       );
       return;
     }
+    // 응답을 기다리지 않고 수정 내용을 바로 보여주고 폼을 닫는다(낙관적 업데이트).
+    // 실패하면 updateBoardDetail 이 원래 글로 되돌리고, 입력해 둔 값 그대로 폼을 다시 연다.
     setSavingEdit(true);
+    setIsEditing(false);
+    Toast.show({ type: "success", text1: "게시글을 수정했어요", visibilityTime: 2000, topOffset: insets.top });
     try {
       await updateBoardDetail({
         id: boardDetail.id,
@@ -444,18 +455,18 @@ const ConnectDetail = () => {
         maxCapacity: capacity,
         deadlineDts: toDeadlinePayload(editDeadline),
       });
-      setIsEditing(false);
-      Alert.alert("완료", "게시글이 수정되었습니다.");
     } catch (error: any) {
       const message =
         typeof error.response?.data === "string"
           ? error.response.data
           : "게시글 수정 중 오류가 발생했습니다.";
-      Alert.alert("수정 실패", message);
+      Toast.hide();
+      setIsEditing(true);
+      Alert.alert("수정 실패", `${message}\n수정 전 내용으로 되돌렸어요. 다시 저장해 주세요.`);
     } finally {
       setSavingEdit(false);
     }
-  }, [boardDetail, savingEdit, editTitle, editContent, editCategory, editDestination, editMaxCapacity, editDeadline, updateBoardDetail]);
+  }, [boardDetail, savingEdit, editTitle, editContent, editCategory, editDestination, editMaxCapacity, editDeadline, updateBoardDetail, insets.top]);
 
   const confirmDelete = useCallback(() => {
     if (!boardDetail) return;
@@ -463,21 +474,27 @@ const ConnectDetail = () => {
       {
         text: "삭제",
         onPress: async () => {
+          // 응답을 기다리지 않고 바로 목록으로 돌아간다(낙관적 처리). 실패하면 그때 알린다.
+          const deletedId = boardDetail.id;
+          markPostDeleted(deletedId);
+          navigation.goBack();
+          Toast.show({ type: "success", text1: "게시글 삭제 완료", visibilityTime: 2000, topOffset: insets.top });
           try {
-            await deleteBoardDetail(boardDetail.id);
-            navigation.goBack();
+            await deleteBoardDetail(deletedId);
           } catch (error: any) {
+            unmarkPostDeleted(deletedId);
             const message =
               typeof error.response?.data === "string"
                 ? error.response.data
                 : "게시글 삭제 중 오류가 발생했습니다.";
-            Alert.alert("삭제 실패", message);
+            Toast.hide();
+            Alert.alert("삭제 실패", `${message}\n게시글은 그대로 남아 있어요.`);
           }
         },
       },
       { text: "취소" },
     ]);
-  }, [boardDetail, deleteBoardDetail, navigation]);
+  }, [boardDetail, deleteBoardDetail, navigation, insets.top]);
 
   // 모집 마감 여부: 인원이 찼거나 마감일이 지났으면 마감 (목록 화면의 참여하기와 같은 기준)
   const isRecruitClosed =
@@ -522,17 +539,18 @@ const ConnectDetail = () => {
         {
           text: "참여 취소",
           onPress: async () => {
+            // 버튼·인원은 leaveBoard 가 응답 전에 바로 바꾼다(실패하면 되돌림)
             setJoining(true);
+            Toast.show({
+              type: "info",
+              text1: "참여를 취소했어요",
+              visibilityTime: 2000,
+              topOffset: insets.top,
+            });
             try {
               await leaveBoard(boardDetail.id);
-              Toast.show({
-                type: "info",
-                text1: "참여를 취소했어요",
-                visibilityTime: 2000,
-                topOffset: insets.top,
-              });
             } catch (error) {
-              showJoinError(error, "참여 취소 중 오류가 발생했습니다.");
+              showJoinError(error, "참여 취소에 실패해 다시 참여 중으로 되돌렸어요.");
             } finally {
               setJoining(false);
             }
@@ -557,20 +575,19 @@ const ConnectDetail = () => {
       {
         text: "참여",
         onPress: async () => {
+          // 버튼·인원은 joinBoard 가 응답 전에 바로 바꾼다(실패하면 되돌림)
           setJoining(true);
+          Toast.show({
+            type: "success",
+            text1: "참여 완료!",
+            text2: `${boardDetail.title} 모집에 참여했습니다.`,
+            visibilityTime: 3000,
+            topOffset: insets.top,
+          });
           try {
             await joinBoard(boardDetail.id);
-            Toast.show({
-              type: "success",
-              text1: "참여 완료!",
-              text2: `${boardDetail.title} 모집에 참여했습니다.`,
-              visibilityTime: 3000,
-              topOffset: insets.top,
-            });
           } catch (error) {
-            showJoinError(error, "참여 중 오류가 발생했습니다.");
-            // 그 사이 정원이 찼을 수 있으니 최신 인원으로 다시 그린다
-            loadBoardDetail(boardDetail.id);
+            showJoinError(error, "참여에 실패해 참여 전으로 되돌렸어요.");
           } finally {
             setJoining(false);
           }
@@ -578,7 +595,7 @@ const ConnectDetail = () => {
       },
       { text: "다음에" },
     ]);
-  }, [boardDetail, joining, me, ensureActor, alertActorUnavailable, isJoined, isRecruitClosed, insets.top, joinBoard, leaveBoard, loadBoardDetail, showJoinError]);
+  }, [boardDetail, joining, me, ensureActor, alertActorUnavailable, isJoined, isRecruitClosed, insets.top, joinBoard, leaveBoard, showJoinError]);
 
   // 모집 채팅방 (글을 올리면 자동으로 생기고, 참여하면 들어간다). 작성자·참여자만 보인다.
   const onPressBoardChat = useCallback(async () => {
@@ -894,25 +911,20 @@ const ConnectDetail = () => {
                     style={[
                       editStyles.joinButton,
                       muted && { backgroundColor: theme.colors.field },
-                      joining && { opacity: 0.6 },
                     ]}
+                    // 참여 상태는 누르는 즉시 바뀌므로 스피너를 띄우지 않는다 (요청 중 중복 클릭은 onPressJoin 이 막는다)
                     onPress={onPressJoin}
-                    disabled={joining}
                     accessibilityRole="button"
                     accessibilityLabel={label}
                   >
-                    {joining ? (
-                      <ActivityIndicator color={muted ? theme.colors.textSecondary : theme.colors.white} />
-                    ) : (
-                      <Text
-                        style={[
-                          editStyles.primaryButtonText,
-                          muted && { color: theme.colors.textSecondary },
-                        ]}
-                      >
-                        {label}
-                      </Text>
-                    )}
+                    <Text
+                      style={[
+                        editStyles.primaryButtonText,
+                        muted && { color: theme.colors.textSecondary },
+                      ]}
+                    >
+                      {label}
+                    </Text>
                   </TouchableOpacity>
                 );
               })()}

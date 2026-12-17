@@ -1,4 +1,4 @@
-import { useState, useCallback, useContext } from "react";
+import { useState, useCallback, useContext, useRef } from "react";
 import axios from "axios"; // axios 라이브러리 임포트
 import { Reply, CreateCommentRequest, ReplyDto } from "@/types"; // 새로 정의한 타입 임포트
 import AuthContext from "@/components/auth/AuthContext"; // 사용자 정보를 가져오기 위함
@@ -12,6 +12,9 @@ export const useReply = () => {
   // 로그인하지 않았어도 댓글을 쓸 수 있다. 이때는 쿠키로 식별되는 게스트가 작성자가 된다.
   const { ensureActor } = useContext(AuthContext);
   const [reply, setReply] = useState<Reply[] | null>(null);
+  // 삭제 실패 시 되돌릴 원래 자리를 찾으려고 최신 목록을 ref 로도 들고 있는다
+  const replyRef = useRef<Reply[] | null>(null);
+  replyRef.current = reply;
   const [replyInput, setReplyInput] = useState("");
   const [replyInputErrorText, setReplyInputErrorText] = useState<string | null>(null); // 에러 메시지 상태 추가
 
@@ -128,19 +131,55 @@ export const useReply = () => {
         {
           text: "삭제",
           onPress: async () => {
+            // 응답을 기다리지 않고 목록에서 바로 뺀다(낙관적 업데이트).
+            // 실패하면 지운 자리에 그대로 되돌린다 (그 사이 새로 단 댓글은 건드리지 않는다).
+            let removed: { item: Reply; parentId: number | null; index: number } | null = null;
+            const current = replyRef.current ?? [];
+            const top = current.findIndex((r) => r.id === replyId);
+            if (top >= 0) {
+              removed = { item: current[top], parentId: null, index: top };
+            } else {
+              for (const r of current) {
+                const at = r.replies?.findIndex((c) => c.id === replyId) ?? -1;
+                if (at >= 0) {
+                  removed = { item: r.replies![at], parentId: r.id, index: at };
+                  break;
+                }
+              }
+            }
+            setReply((prev) =>
+              (prev ?? [])
+                .filter((r) => r.id !== replyId)
+                .map((r) =>
+                  r.replies?.some((c) => c.id === replyId)
+                    ? { ...r, replies: r.replies.filter((c) => c.id !== replyId) }
+                    : r
+                )
+            );
             try {
               const requestUrl = `${API_BASE_URL}/api/boards/${boardId}/comments/${replyId}`;
-              console.log("deleteComment - Calling API:", requestUrl);
-
               await axiosInstance.delete(requestUrl);
-              console.log(`댓글 ID ${replyId} 삭제 성공`);
-
-              Alert.alert("알림", "댓글이 삭제되었습니다.");
-              await loadReply(boardId);
-
             } catch (error: any) {
               console.error(`댓글 ID ${replyId} 삭제 실패:`, error);
-              Alert.alert("오류", error.response?.data?.message || "댓글 삭제에 실패했습니다.");
+              const back = removed as { item: Reply; parentId: number | null; index: number } | null;
+              if (back) {
+                const insertAt = <T,>(arr: T[], i: number, v: T) => [...arr.slice(0, i), v, ...arr.slice(i)];
+                setReply((prev) => {
+                  const list = prev ?? [];
+                  if (back.parentId === null) return insertAt(list, back.index, back.item);
+                  return list.map((r) =>
+                    r.id === back.parentId
+                      ? { ...r, replies: insertAt(r.replies ?? [], back.index, back.item) }
+                      : r
+                  );
+                });
+              } else {
+                loadReply(boardId);
+              }
+              Alert.alert(
+                "댓글 삭제 실패",
+                `${error.response?.data?.message || "댓글 삭제에 실패했습니다."}\n댓글을 다시 되돌렸어요.`
+              );
             }
           },
           style: "destructive"
