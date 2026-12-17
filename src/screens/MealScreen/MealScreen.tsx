@@ -7,6 +7,7 @@ import {
   Text,
   TouchableOpacity,
   View,
+  useWindowDimensions,
 } from "react-native";
 import { MaterialIcons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -50,6 +51,38 @@ const MEAL_TIMES: { key: MealTime; label: string }[] = [
   { key: "dinner", label: "석식" },
 ];
 
+// 화면 폭에 따라 열 수를 정한다. 모바일은 1열, 데스크탑(넓은 화면)은 2~3열 그리드.
+const CONTENT_PADDING = 20;
+const CONTENT_MAX_WIDTH = 1200;
+const CARD_GAP = 12;
+const columnsFor = (width: number) => (width >= 1000 ? 3 : width >= 640 ? 2 : 1);
+
+/**
+ * 식단 사진. 원본 비율(4:3, 1:1 등 사진마다 다름)을 읽어 그 비율 그대로 보여준다.
+ * 예전엔 높이 160 고정 + cover 라서 넓은 화면일수록 위아래가 크게 잘렸다.
+ */
+function MealThumbnail({ uri }: { uri: string }) {
+  const [aspectRatio, setAspectRatio] = useState(4 / 3);
+
+  useEffect(() => {
+    let alive = true;
+    Image.getSize(
+      uri,
+      (w, h) => {
+        if (alive && w > 0 && h > 0) setAspectRatio(w / h);
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [uri]);
+
+  return (
+    <Image source={{ uri }} style={[styles.thumbnail, { aspectRatio }]} resizeMode="contain" />
+  );
+}
+
 const defaultMealTime = (): MealTime => {
   const hour = new Date().getHours();
   if (hour < 9) return "morning";
@@ -64,6 +97,12 @@ export default function MealScreen() {
   const [partial, setPartial] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const { width: windowWidth } = useWindowDimensions();
+  const listWidth = Math.min(windowWidth, CONTENT_MAX_WIDTH) - CONTENT_PADDING * 2;
+
+  const columns = columnsFor(listWidth);
+  // 스크롤바 폭 등으로 픽셀 계산이 넘치지 않게 퍼센트 셀 + 음수 마진으로 그리드를 만든다.
+  const cellStyle = columns > 1 ? { width: `${100 / columns}%` as const } : null;
 
   // 마지막으로 본 캠퍼스 복원 (없으면 강촌)
   useEffect(() => {
@@ -148,7 +187,8 @@ export default function MealScreen() {
       {/* 프레시밀이 아직 식단/사진을 다 안 올린 상태 안내 */}
       {partial && !loading ? (
         <Text style={styles.noticeText}>
-          ⏳ 식단이 아직 다 등록되지 않았습니다(사진 준비 중) — 새로고침으로 다시 확인할 수 있습니다.
+          ⏳ 식단이 아직 다 등록되지 않았습니다(사진 준비 중) — 새로고침으로 다시 확인할 수
+          있습니다.
         </Text>
       ) : null}
 
@@ -161,24 +201,23 @@ export default function MealScreen() {
       ) : list.length === 0 ? (
         <Text style={styles.emptyText}>해당 시간대 식단이 없습니다.</Text>
       ) : (
-        <View style={styles.cardList}>
+        <View style={columns > 1 ? styles.cardGrid : styles.cardList}>
           {list.map((item, index) => (
-            <View key={`${item.corner}-${item.name}-${index}`} style={styles.card}>
-              <View style={styles.cardHead}>
-                <Text style={styles.corner} numberOfLines={1}>
-                  {item.corner}
-                </Text>
-                {item.kcal > 0 ? <Text style={styles.kcal}>{item.kcal}kcal</Text> : null}
+            <View
+              key={`${item.corner}-${item.name}-${index}`}
+              style={columns > 1 ? [styles.gridCell, cellStyle] : null}
+            >
+              <View style={styles.card}>
+                <View style={styles.cardHead}>
+                  <Text style={styles.corner} numberOfLines={1}>
+                    {item.corner}
+                  </Text>
+                  {item.kcal > 0 ? <Text style={styles.kcal}>{item.kcal}kcal</Text> : null}
+                </View>
+                {item.name ? <Text style={styles.mealName}>{item.name}</Text> : null}
+                {item.side ? <Text style={styles.mealSide}>{item.side}</Text> : null}
+                {item.thumbnailUrl ? <MealThumbnail uri={item.thumbnailUrl} /> : null}
               </View>
-              {item.name ? <Text style={styles.mealName}>{item.name}</Text> : null}
-              {item.side ? <Text style={styles.mealSide}>{item.side}</Text> : null}
-              {item.thumbnailUrl ? (
-                <Image
-                  source={{ uri: item.thumbnailUrl }}
-                  style={styles.thumbnail}
-                  resizeMode="cover"
-                />
-              ) : null}
             </View>
           ))}
         </View>
@@ -193,8 +232,11 @@ const styles = StyleSheet.create({
     backgroundColor: theme.colors.surface,
   },
   content: {
-    padding: 20,
+    padding: CONTENT_PADDING,
     gap: 8,
+    width: "100%",
+    maxWidth: CONTENT_MAX_WIDTH,
+    alignSelf: "center",
   },
   headerRow: {
     flexDirection: "row",
@@ -282,8 +324,18 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   cardList: {
-    gap: 10,
+    gap: CARD_GAP,
     marginTop: 4,
+  },
+  cardGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "flex-start",
+    marginTop: 4 - CARD_GAP / 2,
+    marginHorizontal: -CARD_GAP / 2,
+  },
+  gridCell: {
+    padding: CARD_GAP / 2,
   },
   card: {
     borderWidth: 1,
@@ -321,7 +373,6 @@ const styles = StyleSheet.create({
   },
   thumbnail: {
     width: "100%",
-    height: 160,
     borderRadius: theme.radius.sm,
     marginTop: 6,
     backgroundColor: theme.colors.field,
