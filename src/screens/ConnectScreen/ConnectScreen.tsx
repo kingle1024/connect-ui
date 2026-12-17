@@ -13,6 +13,7 @@ import {
   PanResponder,
   RefreshControl,
   ScrollView,
+  ActivityIndicator,
 } from "react-native";
 import Alert from '@blazejkustra/react-native-alert';
 import { Post } from "@/types";
@@ -100,6 +101,7 @@ export default function ConnectScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const {
     posts,
+    postsStatus,
     setPosts,
     loadPosts,
     loadMorePosts,
@@ -496,6 +498,25 @@ export default function ConnectScreen() {
         keyExtractor={(item) => String(item.id)}
         contentContainerStyle={localStyles.listContainer}
         ListEmptyComponent={
+          postsStatus === "error" ? (
+            <View style={localStyles.emptyContainer}>
+              <Text style={localStyles.errorTitle}>모집 글을 불러오지 못했어요.</Text>
+              <Text style={localStyles.emptyText}>잠시 후 다시 시도해 주세요.</Text>
+              <TouchableOpacity
+                style={localStyles.retryButton}
+                onPress={onRefresh}
+                disabled={refreshing}
+              >
+                <Text style={localStyles.retryButtonText}>
+                  {refreshing ? "불러오는 중..." : "다시 시도"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : postsStatus === "loading" ? (
+            <View style={localStyles.emptyContainer}>
+              <ActivityIndicator color={theme.colors.primary} />
+            </View>
+          ) : (
           <View style={localStyles.emptyContainer}>
             <Text style={localStyles.emptyText}>
               {hasActiveSearch
@@ -505,6 +526,7 @@ export default function ConnectScreen() {
                 : `'${selectedCategory}' 카테고리에 모집 글이 없어요.`}
             </Text>
           </View>
+          )
         }
         onEndReached={onEndReached}
         onEndReachedThreshold={0.1}

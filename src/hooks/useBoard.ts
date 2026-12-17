@@ -44,8 +44,14 @@ export const SEARCH_FIELD_OPTIONS = [
 ] as const;
 export type SearchField = (typeof SEARCH_FIELD_OPTIONS)[number]["key"];
 
+// 목록 조회 제한 시간. 넘기면 오류 안내를 띄운다
+const POST_LIST_TIMEOUT_MS = 15000;
+
 export const useBoard = () => {
   const [posts, setPosts] = useState<Post[]>([]);
+  // 목록 조회 상태. 실패를 '글 없음'과 구분해서 보여주려고 둔다
+  // (서버가 DB 에 못 붙어 응답이 멈췄을 때 빈 목록이 "등록된 글이 없어요"로 보여 데이터가 사라진 줄 알았다)
+  const [postsStatus, setPostsStatus] = useState<"loading" | "ok" | "error">("loading");
   // 카테고리 필터. CATEGORY_FILTER_ALL이면 전체 조회
   const [selectedCategory, setSelectedCategory] = useState<string>(CATEGORY_FILTER_ALL);
   // 검색 필터. 필터 시트에서 편집 중인 값(searchField/searchKeyword/openOnly)과
@@ -212,6 +218,8 @@ export const useBoard = () => {
         "/api/boards",
         {
           params: buildFilterParams(),
+          // 서버가 응답 없이 멈추면 무한정 기다리지 않고 실패로 보여준다
+          timeout: POST_LIST_TIMEOUT_MS,
         }
       );
 
@@ -235,8 +243,10 @@ export const useBoard = () => {
       );
       setHasNextPage(postData.nextPageToken != null);
       setNextPageCursor(postData.nextPageToken ?? null);
+      setPostsStatus("ok");
     } catch (ex) {
       console.error(ex);
+      setPostsStatus("error");
     }
   }, [buildFilterParams]);
 
@@ -403,6 +413,7 @@ export const useBoard = () => {
 
   return {
     posts,
+    postsStatus,
     setPosts,
     loadPosts,
     loadMorePosts,

@@ -176,6 +176,25 @@ const localStyles = StyleSheet.create({
     fontSize: 14,
     color: theme.colors.textMuted,
   },
+  // 목록 조회 실패 안내
+  errorTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: theme.colors.text,
+    marginBottom: 6,
+  },
+  retryButton: {
+    marginTop: 16,
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: theme.radius.lg,
+    backgroundColor: theme.colors.primary,
+  },
+  retryButtonText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: theme.colors.white,
+  },
   postItem: {
     backgroundColor: theme.colors.surface,
     padding: 18,
